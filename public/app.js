@@ -42,6 +42,7 @@
     if (typeof s.notes !== 'string') s.notes = '';
     if (typeof s.summary !== 'string') s.summary = '';
     if (!Array.isArray(s.events)) s.events = [];
+    if (!Array.isArray(s.pods)) s.pods = [];                                      // Supagas delivery dockets uploaded as PDFs
     if (!s.deliveryT || typeof s.deliveryT !== 'object') s.deliveryT = {};      // delivery sizes (t) you have recorded, by date
     if (!s.bocSeeded) {                                                          // BOC tax invoices received 19 Nov: they supersede any earlier estimate or entry for those days
       (window.BOC_INVOICES || []).forEach((x) => { if (!s.invoices.some((i) => i.date === x.date && i.docket === x.docket)) s.invoices.push({ ...x }); s.deliveryT[x.date] = x.kg / 1000; });
@@ -842,6 +843,7 @@
         <div class="panel"><div class="tbl-wrap" style="max-height:520px;overflow:auto"><table><thead><tr><th>Invoice date</th><th>Docket</th><th class="r">Invoiced</th><th class="r">$ ex GST</th><th class="r">$/kg</th><th class="r">Gauge est.</th><th class="r">Diff</th><th>Check</th><th></th></tr></thead><tbody>${body}</tbody></table></div></div>
         <div class="panel"><div class="pad" style="padding-bottom:4px"><b>By month</b></div><div class="tbl-wrap"><table><thead><tr><th>Month</th><th class="r">Loads</th><th class="r">Delivered</th><th class="r">t / day</th><th class="r">$ ex GST</th></tr></thead><tbody>${monRows}</tbody></table></div></div>
       </div>
+      ${podPanel()}
       <details class="panel" style="margin-top:14px"><summary>Add an invoice line <small>from next month's statement</small></summary><div class="pad"><div class="form-row">
         <label class="fld"><span>Date</span><input type="date" id="ivDate"></label>
         <label class="fld"><span>Docket</span><input type="text" id="ivDocket" placeholder="e.g. 1913290"></label>
@@ -1130,6 +1132,10 @@
       if (pm !== null) setReading(d, 'pm', pm);
       save(); render(); toast(`Saved ${fmtD(d)}`);
     } else if (a === 'delReading') { state.readings = state.readings.filter((r) => r.d !== b.dataset.d); save(); render(); }
+    else if (a === 'pickPod') $('#podFile').click();
+    else if (a === 'podAdd') applyPod();
+    else if (a === 'podCancel') { podPending = null; render(); }
+    else if (a === 'delPod') { state.pods = state.pods.filter((x) => x.docket !== b.dataset.docket); save(); render(); toast('Docket removed from the list (the delivery it recorded is unchanged)'); }
     else if (a === 'delInvoice') { state.invoices = state.invoices.filter((x) => x.date + '|' + x.docket !== b.dataset.key); save(); render(); }
     else if (a === 'addInvoice') {
       const d = $('#ivDate').value, dk = $('#ivDocket').value.trim() || 'manual', kg = num($('#ivKg').value); let ex = num($('#ivEx').value);
@@ -1243,6 +1249,89 @@
   }
   $('#lbbFile').addEventListener('change', async (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) importSheet(f); });
 
+  /* ---------- Supagas proof-of-delivery PDFs ---------- */
+  let podPending = null, pdfjsP = null;
+  function loadPdfJs() {
+    if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+    if (!pdfjsP) pdfjsP = new Promise((res, rej) => {
+      const sc = document.createElement('script'); sc.src = 'vendor/pdfjs/pdf.min.js?v=3.11.174';
+      sc.onload = () => { window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'vendor/pdfjs/pdf.worker.min.js?v=3.11.174'; res(window.pdfjsLib); };
+      sc.onerror = () => { pdfjsP = null; rej(new Error('could not load the PDF reader')); };
+      document.head.appendChild(sc);
+    });
+    return pdfjsP;
+  }
+  async function pdfText(file) {
+    const lib = await loadPdfJs();
+    const doc = await lib.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+    let out = '';
+    for (let i = 1; i <= doc.numPages; i++) { const c = await (await doc.getPage(i)).getTextContent(); out += c.items.map((x) => x.str).join(' ') + '\n'; }
+    return out;
+  }
+  // Pulls the docket number, delivery date/time and CO2 quantity (kg) out of a Supagas "Proof of Delivery" PDF
+  function parsePod(txt) {
+    const t = txt.replace(/\s+/g, ' ');
+    const r = { docket: '', date: '', time: '', kg: null, netKg: null, text: t };
+    let m = t.match(/Docket\s*No:?\s*([A-Z0-9]+)/i); if (m) r.docket = m[1];
+    m = t.match(/On:\s*(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\s+(\d{1,2}):(\d{2})(?::\d{2})?\s*([AP]M)?)?/i);
+    if (m) {
+      r.date = `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`;
+      if (m[4]) { let h = +m[4]; if (m[6]) { h = h % 12; if (/p/i.test(m[6])) h += 12; } r.time = String(h).padStart(2, '0') + ':' + m[5]; }
+    }
+    m = t.match(/CO2\s*BULK\s+([\d,]+(?:\.\d+)?)/i); if (m) r.kg = parseFloat(m[1].replace(/,/g, ''));
+    m = t.match(/Net Delivery Total\s+([\d,]+(?:\.\d+)?)/i); if (m) r.netKg = parseFloat(m[1].replace(/,/g, ''));
+    return r;
+  }
+  async function importPod(f) {
+    try {
+      toast('Reading ' + f.name + '…');
+      const p = parsePod(await pdfText(f));
+      if (!p.docket && !p.kg && !p.date) return toast(f.name + ': that does not look like a Supagas proof of delivery');
+      podPending = { file: f.name, docket: p.docket, date: p.date, time: p.time, kg: p.kg, netKg: p.netKg };
+      render(); const el = $('#podCard'); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      toast(p.kg ? `Read ${(p.kg / 1000).toFixed(2)} t from docket ${p.docket || ''}. Check it below and press Add delivery.` : 'Could not find the quantity — type it in below.');
+    } catch (err) { toast('Could not read that PDF: ' + err.message); }
+  }
+  function applyPod() {
+    if (!podPending) return;
+    const docket = ($('#podDocket').value || '').trim(), date = $('#podDate').value, time = $('#podTime').value || '21:00', kg = num($('#podKg').value);
+    if (!date || !kg || kg <= 0) return toast('Enter the delivery date and the quantity in kg');
+    if (docket && state.pods.some((x) => x.docket === docket)) return toast(`Docket ${docket} has already been entered`);
+    const t = Math.round(kg) / 1000;
+    state.deliveryT[date] = t;
+    // match an order due around that date that hasn't been ticked off; otherwise log the delivery as a new, already-arrived order
+    const open = state.orders.filter((o) => !o.arrived && Math.abs(M.diffDays(effDate(o), date)) <= 1).sort((a, b) => Math.abs(M.diffDays(effDate(a), date)) - Math.abs(M.diffDays(effDate(b), date)));
+    let o = open[0], how;
+    if (o) {
+      if (Math.abs(o.t - t) > 0.05) { o.ordT = o.t; o.t = t; }
+      o.arrived = true; o.tbc = false; o.arrivedOn = date; o.arrivedAt = time; o.delayed = false; o.note = ((o.note ? o.note + ' · ' : '') + 'Supagas docket ' + docket).trim();
+      how = `matched the order for ${fmtD(effDate(o))}`;
+    } else {
+      o = { id: 'o' + Date.now(), date, time, t, placed: date, note: 'Supagas docket ' + docket, arrived: true, arrivedOn: date, arrivedAt: time, when: 'pm', src: 'pod' };
+      state.orders.push(o); how = 'no matching order, so it was logged as a new delivery';
+    }
+    state.pods.push({ docket, date, time, kg: Math.round(kg), file: podPending.file, order: o.id, added: Date.now() });
+    editOrder = null; podPending = null; save(); render();
+    toast(`${t.toFixed(2)} t delivered ${fmtD(date)} recorded (${how}). Add the level after the delivery as a Live now reading so the forecast restarts from it.`);
+  }
+  function podPanel() {
+    const pend = podPending;
+    const card = pend ? `<div id="podCard" class="banner" style="display:block;margin:12px 0 0"><b>Check what was read from ${esc(pend.file)}</b>
+        <div class="form-row" style="margin-top:8px">
+          <label class="fld"><span>Docket</span><input type="text" id="podDocket" value="${esc(pend.docket)}"></label>
+          <label class="fld"><span>Delivered on</span><input type="date" id="podDate" value="${esc(pend.date)}"></label>
+          <label class="fld"><span>Time</span><input type="time" id="podTime" value="${esc(pend.time)}"></label>
+          <label class="fld"><span>Quantity (kg)</span><input type="number" id="podKg" step="1" min="0" value="${pend.kg === null ? '' : pend.kg}"></label>
+          <button class="btn teal" data-act="podAdd">Add delivery</button> <button class="btn" data-act="podCancel">Cancel</button></div>
+        ${pend.netKg !== null && pend.kg !== null && Math.abs(pend.netKg - pend.kg) > pend.kg * 0.01 ? `<p class="muted" style="font-size:12.5px;margin:6px 0 0">The docket's Net Delivery Total reads ${pend.netKg} — different from the line quantity. Check which one is right.</p>` : ''}
+        <p class="muted" style="font-size:12.5px;margin:6px 0 0">Adding sets the confirmed delivery size for that day and ticks off the matching order as delivered.</p></div>` : '';
+    const rows = state.pods.slice().sort((a, b) => (a.date < b.date ? 1 : -1)).slice(0, 8).map((x) => `<span class="chip plain" title="${esc(x.file || '')}"><i></i>${fmtS(x.date)} · ${(x.kg / 1000).toFixed(2)} t · ${esc(x.docket || 'no docket')} <button class="btn small x" data-act="delPod" data-docket="${esc(x.docket)}" aria-label="Remove docket ${esc(x.docket)} from the list">×</button></span>`).join(' ');
+    return `<div class="panel pad" style="margin-top:14px"><b>Supagas delivery dockets</b> <span class="muted" style="font-size:12.5px">· upload the proof-of-delivery PDF and the delivery is entered for you (you can also drop a PDF anywhere on the page)</span>
+      <div style="margin-top:8px"><button class="btn teal" data-act="pickPod">Upload docket PDF</button></div>${card}
+      ${rows ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px">${rows}</div>` : ''}</div>`;
+  }
+  $('#podFile').addEventListener('change', (e) => { const fs = [...e.target.files]; e.target.value = ''; fs.forEach((f) => importPod(f)); });
+
   // drag and drop (the zone is re-created on every render, so listen on the page)
   const isFiles = (e) => e.dataTransfer && [...(e.dataTransfer.types || [])].includes('Files');
   ['dragenter', 'dragover'].forEach((t) => window.addEventListener(t, (e) => {
@@ -1253,7 +1342,7 @@
   window.addEventListener('drop', (e) => {
     if (!isFiles(e)) return; e.preventDefault();
     const el = $('#drop'); if (el) el.classList.remove('over');
-    [...e.dataTransfer.files].forEach((f) => importSheet(f));          // anywhere on the page works, the zone just shows where
+    [...e.dataTransfer.files].forEach((f) => (/\.pdf$/i.test(f.name) || f.type === 'application/pdf' ? importPod(f) : importSheet(f)));   // anywhere on the page works, the zone just shows where
   });
   app.addEventListener('click', (e) => { if (e.target.closest('#drop')) $('#lbbFile').click(); });
   app.addEventListener('keydown', (e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target.id === 'drop') { e.preventDefault(); $('#lbbFile').click(); } });
