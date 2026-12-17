@@ -72,6 +72,15 @@
     if (!date || ((!tm || tm === '21:00') && !tbc)) return;
     apply(date, tm || '', tbc);
   }, true);
-  new MutationObserver(inject).observe(document.body, { childList: true, subtree: true });
+  // The "Notes for this plan" box is hidden (not removed, so the rest of the page keeps working).
+  function hideNotes() {
+    var box = document.getElementById('notesBox');
+    if (!box) return;
+    box.style.display = 'none';
+    var p = box.previousElementSibling;
+    if (p && /Notes for this plan/i.test(p.textContent || '')) p.style.display = 'none';
+  }
+  new MutationObserver(function () { inject(); hideNotes(); }).observe(document.body, { childList: true, subtree: true });
   inject();
+  hideNotes();
 })();
